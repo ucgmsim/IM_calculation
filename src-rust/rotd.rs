@@ -125,7 +125,12 @@ impl Hull {
             let inside = (e0 > 0.0 && e1 > 0.0 && e2 > 0.0 && e3 > 0.0)
                 || (e0 < 0.0 && e1 < 0.0 && e2 < 0.0 && e3 < 0.0);
             if !inside {
-                self.survivors.push(p);
+                // Adding +0.0 maps -0.0 to +0.0 and leaves every other value
+                // unchanged. The sort below needs this: total_cmp orders -0.0
+                // before +0.0, so mixed-sign zeros would otherwise split points
+                // with the same x and break the lexicographic order the
+                // monotone chain relies on.
+                self.survivors.push([p[0] + 0.0, p[1] + 0.0]);
             }
         }
         self.survivors
@@ -374,10 +379,17 @@ mod tests {
         })
     }
 
+    /// One raw sample, now and then an exact zero of either sign. Real records
+    /// carry both -0.0 and +0.0 wherever a zero gain or taper meets data of
+    /// both signs, and the hull must treat them as the same number.
+    fn arb_sample() -> impl Strategy<Value = f64> {
+        prop_oneof![8 => -1.0f64..1.0, 1 => Just(0.0), 1 => Just(-0.0)]
+    }
+
     /// A batch of records as the (ns, nt) arrays the public entry points take.
     fn arb_batch() -> impl Strategy<Value = (Array2<f64>, Array2<f64>)> {
         (1usize..8, 1usize..MAX_NT).prop_flat_map(|(ns, nt)| {
-            prop::collection::vec((-1.0f64..1.0, -1.0f64..1.0), ns * nt).prop_map(move |samples| {
+            prop::collection::vec((arb_sample(), arb_sample()), ns * nt).prop_map(move |samples| {
                 let split = |pick: fn(&(f64, f64)) -> f64| {
                     Array2::from_shape_vec((ns, nt), samples.iter().map(pick).collect()).unwrap()
                 };
@@ -580,6 +592,48 @@ mod tests {
             assert!(
                 (got[theta] - want[theta]).abs() <= 1e-9 * want[theta].max(1.0),
                 "doubly extreme angle {theta}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_sign_zeros_match_brute() {
+        // -0.0 and +0.0 are the same number, so a record holding both must
+        // give the same hull as one with only +0.0 (issue #280).
+        let comp_0 = array![-3.0, -1.0, -0.0, 0.0, -0.0];
+        let comp_90 = array![0.0, -0.0, -0.0, 1.0, 2.0];
+        let got = peaks(comp_0.view(), comp_90.view());
+        let want = brute_peaks(comp_0.view(), comp_90.view());
+        for theta in 0..180 {
+            assert!(
+                (got[theta] - want[theta]).abs() <= 1e-9 * want[theta].max(1.0),
+                "signed zero angle {theta}: culled {} != brute {}",
+                got[theta],
+                want[theta]
+            );
+        }
+    }
+
+    #[test]
+    fn dead_channel_with_mixed_sign_zeros_matches_brute() {
+        // A zeroed component of a signed record gets zeros of both signs
+        // (0.0 * -x == -0.0), and every point then sits on the x = 0 edge.
+        let nt = 500;
+        let comp_90 = Array1::from_shape_fn(nt, |i| {
+            let t = i as f64;
+            (0.31 * t).sin() - 0.4 * (0.13 * t).cos()
+        });
+        let comp_0 = comp_90.mapv(|v| 0.0 * -v.signum());
+        assert!(comp_0.iter().any(|v| v.is_sign_negative()));
+        assert!(comp_0.iter().any(|v| v.is_sign_positive()));
+        let got = peaks(comp_0.view(), comp_90.view());
+        let want = brute_peaks(comp_0.view(), comp_90.view());
+        for theta in 0..180 {
+            assert!(
+                (got[theta] - want[theta]).abs() <= 1e-9 * want[theta].max(1.0),
+                "dead channel angle {theta}: culled {} != brute {}",
+                got[theta],
+                want[theta]
             );
         }
     }
