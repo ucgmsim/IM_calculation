@@ -280,11 +280,27 @@ def test_snr_benchmark() -> None:
     tp = 3170
 
     # Compute the SNR
-    snr_result_ims, _, _, _, _ = snr_calculation.calculate_snr(waveform, dt, tp)
-
-    assert snr_result_ims.values.astype(float) == pytest.approx(
-        data.values.astype(float), rel=1e-5
+    snr_result_ims, _, _, signal_duration, noise_duration = (
+        snr_calculation.calculate_snr(waveform, dt, tp)
     )
+
+    # The benchmark was made with the old linear duration scaling (Dn / Ds),
+    # so convert it to the sqrt(Dn / Ds) scaling
+    expected = data.values.astype(float) * np.sqrt(signal_duration / noise_duration)
+    assert snr_result_ims.values.astype(float) == pytest.approx(expected, rel=1e-5)
+
+
+def test_snr_pure_noise_reads_one() -> None:
+    """Stationary noise has SNR near 1 even when the windows differ in length."""
+    rng = np.random.default_rng(3)
+    nt, tp, dt = 60000, 5000, 0.01
+    waveform = rng.normal(size=(3, 1, nt))
+    freqs = np.logspace(0, 1.3, 20)
+
+    result = snr_calculation.calculate_snr(waveform, dt, tp, frequencies=freqs)
+
+    assert result.signal_duration / result.noise_duration > 10
+    assert np.median(result.snr_df.values) == pytest.approx(1.0, abs=0.15)
 
 
 def test_snr_noise_duration_in_seconds() -> None:
@@ -447,7 +463,7 @@ def test_snr_outputs_match_fas_of_tapered_windows() -> None:
     assert result.noise_duration == pytest.approx(noise_duration)
     pd.testing.assert_frame_equal(
         result.snr_df,
-        (expected_signal * noise_duration) / (expected_noise * signal_duration),
+        (expected_signal / expected_noise) * np.sqrt(noise_duration / signal_duration),
     )
 
     # The bandwidth argument actually changes the smoothing.

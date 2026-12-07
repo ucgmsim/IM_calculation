@@ -19,7 +19,8 @@ class SNRResult(NamedTuple):
 
     snr_df: pd.DataFrame
     """DataFrame containing the calculated SNR values for each component (000, 090, ver).
-    The index represents frequencies and columns represent the different components."""
+    The index represents frequencies and columns represent the different components.
+    SNR = (FAS signal / FAS noise) * sqrt(noise_duration / signal_duration)."""
 
     fas_signal_df: pd.DataFrame
     """DataFrame containing the Fourier amplitude spectra of the signal portion
@@ -49,6 +50,10 @@ def calculate_snr(
 ) -> SNRResult:
     """
     Calculates the SNR of a waveform given a tp and common frequency vector
+
+    The FAS ratio is scaled by sqrt(noise_duration / signal_duration). The FAS of
+    stationary noise grows with the square root of the window length, so this makes
+    pure noise read SNR = 1 whatever the two window lengths are.
 
     Parameters
     ----------
@@ -131,9 +136,10 @@ def calculate_snr(
 
     # Calculate the SNR. Dataset arithmetic aligns on variable name, so this
     # produces a 5-variable (000/090/ver/geom/eas) dataset just like fas_signal
-    # and fas_noise.
+    # and fas_noise. The windows are matched by sqrt(noise_duration / signal_duration)
+    # as the FAS of stationary noise grows with sqrt(duration).
     with np.errstate(divide="ignore", invalid="ignore"):
-        snr = (fas_signal * noise_duration) / (fas_noise * signal_duration)
+        snr = (fas_signal / fas_noise) * np.sqrt(noise_duration / signal_duration)
 
     snr_df = _component_frame(snr)
     fas_signal_df = _component_frame(fas_signal)
