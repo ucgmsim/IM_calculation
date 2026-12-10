@@ -280,14 +280,11 @@ def test_snr_benchmark() -> None:
     tp = 3170
 
     # Compute the SNR
-    snr_result_ims, _, _, signal_duration, noise_duration = (
-        snr_calculation.calculate_snr(waveform, dt, tp)
-    )
+    snr_result_ims, _, _, _, _ = snr_calculation.calculate_snr(waveform, dt, tp)
 
-    # The benchmark was made with the old linear duration scaling (Dn / Ds),
-    # so convert it to the sqrt(Dn / Ds) scaling
-    expected = data.values.astype(float) * np.sqrt(signal_duration / noise_duration)
-    assert snr_result_ims.values.astype(float) == pytest.approx(expected, rel=1e-5)
+    assert snr_result_ims.values.astype(float) == pytest.approx(
+        data.values.astype(float), rel=1e-5
+    )
 
 
 def test_snr_pure_noise_reads_one() -> None:
