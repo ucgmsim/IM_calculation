@@ -196,6 +196,7 @@ def calculate_ims(
         Sampling interval (dt) of the waveform.
     ims_list : list of IM, optional
         List of intensity measures (IMs) to calculate, e.g., [IM.PGA, IM.pSA, IM.CAV].
+        IM names given as strings (e.g. "PGA") are also accepted.
     periods : np.ndarray, optional
         List of periods required for calculating the pseudo-spectral acceleration (pSA).
     frequencies : np.ndarray, optional
@@ -232,6 +233,12 @@ def calculate_ims(
     pgv = functools.cache(lambda: ims.peak_ground_velocity(waveform, dt))
     # Iterate through IMs and calculate them
     for im in ims_list:
+        try:
+            im = IM(im)
+        except ValueError:
+            raise ValueError(
+                f"IM {im} not recognized. Available IMs are {IM.__members__.keys()}"
+            ) from None
         if im == IM.PGA:
             dataset = ims.peak_ground_acceleration(waveform)
             result = _dataset_to_frame(dataset, [im.value])

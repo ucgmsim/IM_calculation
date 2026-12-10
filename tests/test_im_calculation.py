@@ -194,3 +194,18 @@ def test_dataset_to_frame_drops_non_dimension_coordinates() -> None:
     assert list(frame.index) == ["PGA"]
     assert frame.loc["PGA", "000"] == 1.0
     assert frame.loc["PGA", "090"] == 2.0
+
+
+def test_string_im_names_match_enum(
+    station_waveform: npt.NDArray[np.float64],
+) -> None:
+    """IM names passed as strings give the same result as `IM` members."""
+    from_strings = im_calculation.calculate_ims(
+        station_waveform,
+        DT,
+        ["AI", "PGA"],  # ty: ignore[invalid-argument-type]  # deliberately strings
+    )
+    from_enum = im_calculation.calculate_ims(
+        station_waveform, DT, [ims.IM.AI, ims.IM.PGA]
+    )
+    pd.testing.assert_frame_equal(from_strings, from_enum)
