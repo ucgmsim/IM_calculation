@@ -287,6 +287,19 @@ def test_snr_benchmark() -> None:
     )
 
 
+def test_snr_pure_noise_reads_one() -> None:
+    """Stationary noise has SNR near 1 even when the windows differ in length."""
+    rng = np.random.default_rng(3)
+    nt, tp, dt = 60000, 5000, 0.01
+    waveform = rng.normal(size=(3, 1, nt))
+    freqs = np.logspace(0, 1.3, 20)
+
+    result = snr_calculation.calculate_snr(waveform, dt, tp, frequencies=freqs)
+
+    assert result.signal_duration / result.noise_duration > 10
+    assert np.median(result.snr_df.values) == pytest.approx(1.0, abs=0.15)
+
+
 def test_snr_noise_duration_in_seconds() -> None:
     """A noise window under 1s (in seconds, not samples) must raise."""
     rng = np.random.default_rng(0)
@@ -447,7 +460,7 @@ def test_snr_outputs_match_fas_of_tapered_windows() -> None:
     assert result.noise_duration == pytest.approx(noise_duration)
     pd.testing.assert_frame_equal(
         result.snr_df,
-        (expected_signal * noise_duration) / (expected_noise * signal_duration),
+        (expected_signal / expected_noise) * np.sqrt(noise_duration / signal_duration),
     )
 
     # The bandwidth argument actually changes the smoothing.
