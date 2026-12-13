@@ -390,12 +390,17 @@ def test_bins_for_samples_matches_the_fas_padding() -> None:
 
 
 @pytest.mark.parametrize("bandwidth", [0.0, -40.0, np.nan, np.inf])
-def test_invalid_bandwidth_rejected(bandwidth: float) -> None:
+def test_invalid_bandwidth_rejected(bandwidth: float, tmp_path: Path) -> None:
     """A bandwidth that is not positive and finite is rejected up front."""
     with pytest.raises(ValueError, match="bandwidth must be positive and finite"):
         konno_ohmachi.smoothing_matrix(5, bandwidth)
     with pytest.raises(ValueError, match="bandwidth must be positive and finite"):
         konno_ohmachi.smooth(np.ones((2, 5)), bandwidth, konno_ohmachi.MatrixStore())
+    # The spill path must reject it too, not cache an all-NaN matrix.
+    store = konno_ohmachi.MatrixStore(memory_budget=0, scratch_directory=tmp_path)
+    with pytest.raises(ValueError, match="bandwidth must be positive and finite"):
+        store.get(65, bandwidth)
+    assert len(store) == 0
 
 
 def test_bins_for_samples_is_an_exact_integer() -> None:

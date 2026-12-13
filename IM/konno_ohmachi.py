@@ -191,7 +191,13 @@ class MatrixStore:
         ndarray or None
             The matrix, in memory or memory-mapped, or None if it fits nowhere
             and the caller should smooth matrix-free.
+
+        Raises
+        ------
+        ValueError
+            If `bandwidth` is zero, negative, infinite or NaN.
         """
+        _check_bandwidth(bandwidth)
         key = (n_bins, bandwidth)
 
         with self._lock:
