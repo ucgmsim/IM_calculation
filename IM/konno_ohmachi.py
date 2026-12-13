@@ -1,6 +1,7 @@
 """Konno-Ohmachi spectral smoothing."""
 
 import contextlib
+import numbers
 import os
 import shutil
 import tempfile
@@ -244,7 +245,7 @@ class MatrixStore:
         bandwidth : float, optional
             Bandwidth of the Konno-Ohmachi window.
         """
-        sizes = [n_bins] if isinstance(n_bins, int) else n_bins
+        sizes = [n_bins] if isinstance(n_bins, numbers.Integral) else n_bins
         for size in sizes:
             self.get(size, bandwidth)
 

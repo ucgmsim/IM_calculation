@@ -550,3 +550,16 @@ def test_warm_honours_the_bandwidth(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert store.get(129, 40.0) is not None
     assert len(store) == 2
+
+
+def test_warm_accepts_numpy_integer_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A NumPy integer is a single size, not an iterable of sizes."""
+    store = konno_ohmachi.MatrixStore()
+    store.warm(np.int64(129))
+    assert len(store) == 1
+
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a warmed matrix was rebuilt instead of reused")
+
+    monkeypatch.setattr(konno_ohmachi, "smoothing_matrix", explode)
+    assert store.get(129) is not None
