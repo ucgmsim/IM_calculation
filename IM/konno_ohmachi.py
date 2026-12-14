@@ -239,20 +239,22 @@ class MatrixStore:
             return self._cache[key]
 
     def warm(
-        self, n_bins: int | Iterable[int], bandwidth: float = DEFAULT_BANDWIDTH
+        self,
+        n_bins: int | np.integer | Iterable[int | np.integer],
+        bandwidth: float = DEFAULT_BANDWIDTH,
     ) -> None:
         """Build matrices ahead of time.
 
         Parameters
         ----------
         n_bins : int or iterable of int
-            Bin counts to build for.
+            Bin counts to build for. NumPy integers are accepted too.
         bandwidth : float, optional
             Bandwidth of the Konno-Ohmachi window.
         """
-        sizes = [n_bins] if isinstance(n_bins, int) else n_bins
+        sizes = [n_bins] if isinstance(n_bins, (int, np.integer)) else n_bins
         for size in sizes:
-            self.get(size, bandwidth)
+            self.get(int(size), bandwidth)
 
     def clear(self) -> None:
         """Drop every matrix held and close the scratch files."""
