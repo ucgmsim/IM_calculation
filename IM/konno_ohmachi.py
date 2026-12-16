@@ -182,17 +182,17 @@ def _interpolated_rows(
             # Nothing is within any bandwidth of 0 Hz but 0 Hz itself.
             windows[0] = 0.0
             windows[0, 0] = 1.0
-            windows /= windows.sum(axis=1, keepdims=True)
+        windows /= windows.sum(axis=1, keepdims=True)
 
         # Recovers the upper and lower arrays, essentially the inverse of np.concatenate
         index_lower, index_upper = np.split(index, 2)
         weight = upper_weight[rows, np.newaxis]
         np.multiply(windows[index_lower], 1 - weight, out=matrix[rows])
         matrix[rows] += windows[index_upper] * weight
-        # Because matrix is being stored in a functools.lru_cache we need to
-        # ensure it cannot be written into which would corrupt the matrix shared
-        # between several consumers.
-        matrix.setflags(write=False)
+    # Because matrix is being stored in a functools.lru_cache we need to
+    # ensure it cannot be written into which would corrupt the matrix shared
+    # between several consumers.
+    matrix.setflags(write=False)
     return matrix
 
 
