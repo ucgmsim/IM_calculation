@@ -911,7 +911,17 @@ def _fas_kernel(
     fourier = np.empty((n_components, rows, n_fa), dtype=np.complex128)
     for index in range(n_components):
         fourier[index] = np.fft.rfft(components[index], n=n_fft, axis=-1) * dt
+
+    # RotD is the only statistic that needs the phase, so it is taken first and
+    # the complex spectra freed before the amplitude arrays are built. Holding
+    # both would dominate the peak memory of a chunk of many stations.
+    rotd = np.empty((rows, n_freqs, 5), dtype=np.float64)
+    for row in range(rows):
+        rotd[row] = _fas_rotd(
+            fourier[Component.COMP_0, row], fourier[Component.COMP_90, row], smoothing
+        )
     spectra = np.abs(fourier)
+    del fourier
 
     # EAS is computed from the *unsmoothed* spectrum to avoid distortion of
     # inter-frequency correlations, then smoothed alongside 000/090/ver.
@@ -924,11 +934,6 @@ def _fas_kernel(
     smoothed = spectra_and_eas @ smoothing.T
 
     geom = np.sqrt(smoothed[Component.COMP_0] * smoothed[Component.COMP_90])
-    rotd = np.empty((rows, n_freqs, 5), dtype=np.float64)
-    for row in range(rows):
-        rotd[row] = _fas_rotd(
-            fourier[Component.COMP_0, row], fourier[Component.COMP_90, row], smoothing
-        )
     peaks = np.stack([smoothed[0], smoothed[1], smoothed[2], geom], axis=-1)
     out = np.concatenate([peaks, rotd, smoothed[3][..., np.newaxis]], axis=-1)
     return out.reshape(lead + (n_freqs, len(FAS_COMPONENTS)))
