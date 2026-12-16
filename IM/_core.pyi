@@ -12,9 +12,6 @@ type _Array3F64 = np.ndarray[tuple[int, int, int], np.dtype[np.float64]]
 
 def _arias_intensity(waveforms_py: np.ndarray, dt: float) -> _Array1F64: ...
 def _cav(waveforms_py: np.ndarray, dt: float) -> _Array1F64: ...
-def _konno_ohmachi_interpolated_rows(
-    n_bins: int, bandwidth: float, positions_py: np.ndarray
-) -> _Array2F64: ...
 def _psa(
     comp_0_py: np.ndarray,
     comp_90_py: np.ndarray,

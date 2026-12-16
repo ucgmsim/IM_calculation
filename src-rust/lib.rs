@@ -1,7 +1,6 @@
 pub mod arias_intensity;
 pub mod cav;
 pub mod constants;
-pub mod konno_ohmachi;
 pub mod psa;
 pub mod rotd;
 pub mod significant_duration;
@@ -13,12 +12,11 @@ use pyo3::prelude::*;
 /// import the module.
 #[pymodule]
 mod _core {
-    use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+    use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray2};
     use pyo3::prelude::*;
 
     use crate::arias_intensity;
     use crate::cav;
-    use crate::konno_ohmachi;
     use crate::psa;
     use crate::rotd;
     use crate::significant_duration;
@@ -43,23 +41,6 @@ mod _core {
         let waveforms = waveforms_py.as_array();
         let waveform_cav = py.detach(|| cav::cav(waveforms, dt));
         waveform_cav.into_pyarray(py)
-    }
-
-    /// Rows of the Konno-Ohmachi smoothing matrix linearly interpolated at
-    /// fractional bin `positions`.
-    ///
-    /// Returns a `(len(positions), n_bins)` row-major `float64` array whose rows
-    /// each sum to one. Every position must lie in `0..=n_bins - 1`.
-    #[pyfunction]
-    fn _konno_ohmachi_interpolated_rows<'py>(
-        py: Python<'py>,
-        n_bins: usize,
-        bandwidth: f64,
-        positions_py: PyReadonlyArray1<f64>,
-    ) -> Bound<'py, PyArray2<f64>> {
-        let positions = positions_py.as_array();
-        let rows = py.detach(|| konno_ohmachi::interpolated_rows(n_bins, bandwidth, positions));
-        rows.into_pyarray(py)
     }
 
     /// Pseudo-spectral acceleration statistics for every station and period.

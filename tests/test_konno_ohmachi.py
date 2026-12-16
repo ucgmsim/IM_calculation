@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 import pytest
+from numpy.testing import assert_array_equal
 
 from IM import konno_ohmachi
 
@@ -182,34 +183,79 @@ def test_interpolated_matrix_rejects_invalid_bandwidth(bandwidth: float) -> None
         konno_ohmachi.interpolated_smoothing_matrix(65, [1.0], bandwidth)
 
 
-def test_interpolated_matrix_is_cached_and_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_interpolated_matrix_is_cached_and_read_only() -> None:
     """Building costs far more than applying, so a repeat request must not
     rebuild; the shared result must not be writable."""
-    original = konno_ohmachi._core._konno_ohmachi_interpolated_rows
-    calls: list[tuple[int, float]] = []
-
-    def counting(
-        n_bins: int, bandwidth: float, positions: npt.NDArray[np.float64]
-    ) -> npt.NDArray[np.float64]:
-        calls.append((n_bins, bandwidth))
-        return original(n_bins, bandwidth, positions)
-
-    monkeypatch.setattr(
-        konno_ohmachi._core, "_konno_ohmachi_interpolated_rows", counting
-    )
-
     first = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
     again = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
-    konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.5], 40.0)
-    konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 20.0)
+    moved = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.5], 40.0)
+    wider = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 20.0)
 
     assert again is first
-    assert calls == [(65, 40.0), (65, 40.0), (65, 20.0)]
+    assert not np.allclose(moved, first)
+    assert not np.allclose(wider, first)
     with pytest.raises(ValueError, match="read-only"):
         first[0, 0] = 1.0
 
     konno_ohmachi.clear_matrix_cache()
-    konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
-    assert len(calls) == 4
+    rebuilt = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
+    assert rebuilt is not first
+    assert_array_equal(rebuilt, first)
+
+
+def test_window_peaks_at_its_centre_and_vanishes_at_dc() -> None:
+    matrix = full_matrix(129, 40.0)
+    assert_array_equal(matrix.argmax(axis=1), np.arange(129))
+    assert_array_equal(matrix[1:, 0], 0.0)
+
+
+def test_dc_row_is_a_unit_impulse() -> None:
+    """Nothing is within any bandwidth of 0 Hz but 0 Hz itself."""
+    matrix = full_matrix(129, 40.0)
+    assert_array_equal(matrix[0], np.eye(129)[0])
+
+
+@pytest.mark.parametrize("n_bins", [65, 129, 257])
+def test_rows_sum_to_one(n_bins: int) -> None:
+    """Each row is the weight set behind one output, so each sums to one."""
+    assert full_matrix(n_bins, 40.0).sum(axis=1) == pytest.approx(1.0, rel=1e-12)
+
+
+def test_larger_bandwidth_is_narrower() -> None:
+    """A larger bandwidth puts more of a row's weight on its centre."""
+    centre = np.arange(1, 65)
+    wide = full_matrix(65, 20.0)[centre, centre]
+    narrow = full_matrix(65, 80.0)[centre, centre]
+    assert np.all(narrow >= wide)
+    assert np.all(narrow[8:] > wide[8:])
+
+
+@pytest.mark.parametrize("fraction", [0.0, 0.25, 0.5, 0.999])
+def test_flat_spectrum_is_preserved_between_bins(fraction: float) -> None:
+    n_bins = 48
+    positions = np.minimum(np.arange(n_bins) + fraction, n_bins - 1)
+    matrix = konno_ohmachi.interpolated_smoothing_matrix(n_bins, positions, 40.0)
+    assert matrix @ np.ones(n_bins) == pytest.approx(1.0, rel=1e-12)
+
+
+def test_degenerate_sizes() -> None:
+    one = konno_ohmachi.interpolated_smoothing_matrix(1, [0.0], 40.0)
+    assert_array_equal(one, [[1.0]])
+
+    two = konno_ohmachi.interpolated_smoothing_matrix(2, [0.0, 0.5, 1.0], 40.0)
+    assert_array_equal(two, [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]])
+
+
+def test_matrix_does_not_depend_on_the_block_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The matrix is built a block of rows at a time to stay in cache."""
+    positions = np.linspace(0, 128, 37)
+    whole = konno_ohmachi.interpolated_smoothing_matrix(129, positions, 40.0)
+    konno_ohmachi.clear_matrix_cache()
+    # Five rows to a block, which does not divide 37.
+    monkeypatch.setattr(konno_ohmachi, "MATRIX_BLOCK_BYTES", 5 * 2 * 129 * 8)
+    blocked = konno_ohmachi.interpolated_smoothing_matrix(129, positions, 40.0)
+
+    assert blocked is not whole
+    assert blocked == pytest.approx(whole, rel=1e-12, abs=1e-300)
