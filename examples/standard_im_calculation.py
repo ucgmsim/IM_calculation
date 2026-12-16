@@ -21,12 +21,13 @@ im_results = im_calculation.calculate_ims(waveform, dt)
 benchmark_dir = Path(__file__).parent.parent / "tests" / "resources"
 benchmark_im_results = pd.read_csv(benchmark_dir / "im_benchmark.csv", index_col=0)
 
-# The benchmark predates the RotD orientation components, so compare only the
-# components it has.
+# The benchmark predates the RotD orientation components and RotD for FAS, so
+# compare only the values it has.
 components = [c for c in im_results.index if c in benchmark_im_results.index]
+benchmark_im_results = benchmark_im_results.loc[components]
 pd.testing.assert_frame_equal(
-    im_results.loc[components],
-    benchmark_im_results.loc[components],
+    im_results.loc[components].where(benchmark_im_results.notna()),
+    benchmark_im_results,
     atol=5e-4,
     rtol=0.01,
 )
