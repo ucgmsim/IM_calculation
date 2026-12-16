@@ -19,7 +19,13 @@ from hypothesis.extra import numpy as nst
 from numpy.testing import assert_array_almost_equal, assert_array_equal
 from pytest import Metafunc
 
-from IM import im_calculation, ims, snr_calculation, waveform_reading
+from IM import (
+    im_calculation,
+    ims,
+    konno_ohmachi,
+    snr_calculation,
+    waveform_reading,
+)
 
 
 @pytest.fixture
@@ -1190,6 +1196,37 @@ def test_rotd_orientation_of_a_polarised_record(polarisation: int) -> None:
     assert result["rotd0"].values == pytest.approx(0, abs=1e-12)
     assert result["rotd100"].values / result["rotd50"].values == pytest.approx(
         np.sqrt(2), rel=1e-9
+    )
+
+
+def test_fas_matches_smoothing_every_bin_then_interpolating(
+    sample_waveforms: npt.NDArray[np.float64],
+) -> None:
+    """FAS applies smoothing and interpolation as one matrix. That must give
+    what smoothing every rfft bin and then interpolating gives, including at
+    0 Hz, on a bin, between bins and at the Nyquist frequency."""
+    dt = 0.01
+    n_fft = 128
+    bin_frequencies = np.fft.rfftfreq(n_fft, dt)
+    freqs = np.array([0.0, 0.5, bin_frequencies[7], 3.3, 12.0, 49.99, 50.0])
+    rng = np.random.default_rng(0)
+    waveforms = sample_waveforms + rng.standard_normal(sample_waveforms.shape)
+
+    spectra = np.abs(np.fft.rfft(waveforms, n=n_fft, axis=-1) * dt)
+    eas = np.sqrt(0.5 * (spectra[0] ** 2 + spectra[1] ** 2))
+    n_bins = len(bin_frequencies)
+    every_bin = konno_ohmachi.interpolated_smoothing_matrix(n_bins, np.arange(n_bins))
+    smoothed = np.concatenate([spectra, eas[np.newaxis]]) @ every_bin.T
+    expected = np.apply_along_axis(
+        lambda row: np.interp(freqs, bin_frequencies, row), -1, smoothed
+    )
+
+    fas = ims.fourier_amplitude_spectra(waveforms, dt, freqs)
+
+    for index, component in enumerate(["000", "090", "ver", "eas"]):
+        assert fas[component].values == pytest.approx(expected[index], rel=1e-12)
+    assert fas["geom"].values == pytest.approx(
+        np.sqrt(expected[0] * expected[1]), rel=1e-12
     )
 
 
