@@ -568,3 +568,92 @@ def test_warm_accepts_numpy_integer_sizes(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(konno_ohmachi, "smoothing_matrix", explode)
     assert store.get(129) is not None
+
+
+@pytest.mark.parametrize("bandwidth", [20.0, 40.0, konno_ohmachi.DEFAULT_BANDWIDTH])
+def test_interpolated_matrix_matches_smoothing_then_interpolating(
+    bandwidth: float,
+) -> None:
+    """The composed matrix gives what the two separate steps give."""
+    n_bins = 129
+    bin_frequencies = np.fft.rfftfreq((n_bins - 1) * 2, d=0.01)
+    spacing = bin_frequencies[1]
+    frequencies = np.array([0.0, 0.3, 1.0, 7.77, 25.0, 49.9, bin_frequencies[-1]])
+    spectra = np.random.default_rng(0).random((3, n_bins)) + 0.5
+
+    smoothed = spectra @ obspy_smoothing_matrix(n_bins, bandwidth).T
+    expected = np.stack(
+        [np.interp(frequencies, bin_frequencies, row) for row in smoothed]
+    )
+
+    matrix = konno_ohmachi.interpolated_smoothing_matrix(
+        n_bins, frequencies / spacing, bandwidth
+    )
+
+    assert matrix.shape == (len(frequencies), n_bins)
+    assert matrix.dtype == np.float64
+    assert spectra @ matrix.T == pytest.approx(expected, rel=1e-12)
+    assert matrix.sum(axis=1) == pytest.approx(1.0, rel=1e-12)
+
+
+def test_interpolated_matrix_on_the_bins_is_the_smoothing_matrix() -> None:
+    n_bins = 65
+    matrix = konno_ohmachi.interpolated_smoothing_matrix(
+        n_bins, np.arange(n_bins), 40.0
+    )
+    assert matrix == pytest.approx(obspy_smoothing_matrix(n_bins, 40.0), abs=1e-12)
+
+
+def test_interpolated_matrix_without_positions_is_empty() -> None:
+    matrix = konno_ohmachi.interpolated_smoothing_matrix(65, [], 40.0)
+    assert matrix.shape == (0, 65)
+
+
+@pytest.mark.parametrize("position", [-0.5, 64.5, np.nan, np.inf])
+def test_interpolated_matrix_rejects_positions_off_the_bins(position: float) -> None:
+    with pytest.raises(ValueError, match=r"positions must lie in \[0, 64\]"):
+        konno_ohmachi.interpolated_smoothing_matrix(65, [1.0, position], 40.0)
+
+
+def test_interpolated_matrix_rejects_positions_that_are_not_a_vector() -> None:
+    with pytest.raises(ValueError, match="one dimensional"):
+        konno_ohmachi.interpolated_smoothing_matrix(65, [[1.0, 2.0]], 40.0)
+
+
+@pytest.mark.parametrize("bandwidth", [0.0, -1.0, np.nan, np.inf])
+def test_interpolated_matrix_rejects_invalid_bandwidth(bandwidth: float) -> None:
+    with pytest.raises(ValueError, match="bandwidth must be positive and finite"):
+        konno_ohmachi.interpolated_smoothing_matrix(65, [1.0], bandwidth)
+
+
+def test_interpolated_matrix_is_cached_and_read_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Building costs far more than applying, so a repeat request must not
+    rebuild; the shared result must not be writable."""
+    original = konno_ohmachi._core._konno_ohmachi_interpolated_rows
+    calls: list[tuple[int, float]] = []
+
+    def counting(
+        n_bins: int, bandwidth: float, positions: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64]:
+        calls.append((n_bins, bandwidth))
+        return original(n_bins, bandwidth, positions)
+
+    monkeypatch.setattr(
+        konno_ohmachi._core, "_konno_ohmachi_interpolated_rows", counting
+    )
+
+    first = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
+    again = konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
+    konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.5], 40.0)
+    konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 20.0)
+
+    assert again is first
+    assert calls == [(65, 40.0), (65, 40.0), (65, 20.0)]
+    with pytest.raises(ValueError, match="read-only"):
+        first[0, 0] = 1.0
+
+    konno_ohmachi.clear_matrix_cache()
+    konno_ohmachi.interpolated_smoothing_matrix(65, [1.5, 2.0], 40.0)
+    assert len(calls) == 4

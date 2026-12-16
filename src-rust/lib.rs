@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 /// import the module.
 #[pymodule]
 mod _core {
-    use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray2};
+    use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
     use pyo3::prelude::*;
 
     use crate::arias_intensity;
@@ -58,6 +58,23 @@ mod _core {
         stop: usize,
     ) -> Bound<'py, PyArray2<f32>> {
         let rows = py.detach(|| konno_ohmachi::matrix_rows(n_bins, bandwidth, start, stop));
+        rows.into_pyarray(py)
+    }
+
+    /// Rows of the Konno-Ohmachi smoothing matrix linearly interpolated at
+    /// fractional bin `positions`.
+    ///
+    /// Returns a `(len(positions), n_bins)` row-major `float64` array whose rows
+    /// each sum to one. Every position must lie in `0..=n_bins - 1`.
+    #[pyfunction]
+    fn _konno_ohmachi_interpolated_rows<'py>(
+        py: Python<'py>,
+        n_bins: usize,
+        bandwidth: f64,
+        positions_py: PyReadonlyArray1<f64>,
+    ) -> Bound<'py, PyArray2<f64>> {
+        let positions = positions_py.as_array();
+        let rows = py.detach(|| konno_ohmachi::interpolated_rows(n_bins, bandwidth, positions));
         rows.into_pyarray(py)
     }
 

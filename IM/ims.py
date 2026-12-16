@@ -815,41 +815,12 @@ def pseudo_spectral_acceleration(
     )
 
 
-def _interpolate(
-    smoothed: np.ndarray,
-    fa_frequencies: npt.NDArray[np.float64],
-    freqs: npt.NDArray[np.float64],
-) -> np.ndarray:
-    """Interpolate a smoothed spectrum onto the requested frequencies.
-
-    Parameters
-    ----------
-    smoothed : ndarray
-        Smoothed spectrum values, shape `(..., len(fa_frequencies))`.
-    fa_frequencies : ndarray of float64
-        The `rfft` bin frequencies the spectrum is defined on (Hz).
-    freqs : ndarray of float64
-        Frequencies to interpolate onto (Hz).
-
-    Returns
-    -------
-    ndarray
-        The spectrum at `freqs`, shape `(..., len(freqs))`.
-    """
-    interpolator = sp.interpolate.make_interp_spline(
-        fa_frequencies, smoothed, axis=-1, k=1
-    )
-    return interpolator(freqs)
-
-
 def _fas_kernel(
     block: np.ndarray,
     *,
     dt: float,
     n_fft: int,
-    freqs: npt.NDArray[np.float64],
-    fa_frequencies: npt.NDArray[np.float64],
-    bandwidth: float,
+    smoothing: npt.NDArray[np.float64],
 ) -> np.ndarray:
     """Kernel for `fourier_amplitude_spectra`.
 
@@ -861,45 +832,38 @@ def _fas_kernel(
         Timestep resolution (s).
     n_fft : int
         Length the record is zero-padded to before the real FFT.
-    freqs : ndarray of float
-        Output frequencies (Hz) the smoothed spectrum is interpolated onto.
-    fa_frequencies : ndarray of float
-        The `rfft` bin frequencies (Hz) the smoothed spectrum is defined on.
-    bandwidth : float
-        Bandwidth of the Konno-Ohmachi smoothing window.
+    smoothing : ndarray of float
+        The `(n_freqs, n_bins)` matrix from
+        `konno_ohmachi.interpolated_smoothing_matrix`, which smooths an `rfft`
+        spectrum and interpolates it onto the output frequencies.
 
     Returns
     -------
     ndarray
-        A `(*lead, len(freqs), len(FAS_COMPONENTS))` array of Fourier
+        A `(*lead, n_freqs, len(FAS_COMPONENTS))` array of Fourier
         amplitudes, the last component being EAS.
     """
     components, lead = _components(block)
     n_components, rows, _ = components.shape
-    n_fa = len(fa_frequencies)
+    n_freqs, n_fa = smoothing.shape
 
     spectra = np.empty((n_components, rows, n_fa), dtype=np.float64)
     for index in range(n_components):
         spectra[index] = np.abs(np.fft.rfft(components[index], n=n_fft, axis=-1) * dt)
 
     # EAS is computed from the *unsmoothed* spectrum to avoid distortion of
-    # inter-frequency correlations, then smoothed alongside 000/090/ver in a
-    # single pass over the (potentially huge) Konno matrix.
+    # inter-frequency correlations, then smoothed alongside 000/090/ver.
     eas_unsmoothed = np.sqrt(
         0.5
         * (np.square(spectra[Component.COMP_0]) + np.square(spectra[Component.COMP_90]))
     )
     spectra_and_eas = np.concatenate([spectra, eas_unsmoothed[np.newaxis]], axis=0)
 
-    smoothed = _interpolate(
-        konno_ohmachi.smooth(spectra_and_eas, bandwidth),
-        fa_frequencies,
-        freqs,
-    )
+    smoothed = spectra_and_eas @ smoothing.T
 
     geom = np.sqrt(smoothed[Component.COMP_0] * smoothed[Component.COMP_90])
     out = np.stack([smoothed[0], smoothed[1], smoothed[2], geom, smoothed[3]], axis=-1)
-    return out.reshape(lead + (len(freqs), len(FAS_COMPONENTS)))
+    return out.reshape(lead + (n_freqs, len(FAS_COMPONENTS)))
 
 
 def fourier_amplitude_spectra(
@@ -949,7 +913,15 @@ def fourier_amplitude_spectra(
         freqs = freqs[freqs <= nyquist_frequency]
 
     n_fft = 2 ** int(np.ceil(np.log2(waveform.sizes["time"])))
-    fa_frequencies = np.fft.rfftfreq(n_fft, dt)
+    n_bins = n_fft // 2 + 1
+    # The rfft bins are `n_fft * dt` apart, so this is each output frequency in
+    # fractional bins. The clip only absorbs rounding at the Nyquist frequency.
+    positions = np.clip(freqs * (n_fft * dt), 0, n_bins - 1)
+    # Smoothing every bin and then interpolating onto `freqs` are both linear,
+    # so they are applied as one `(len(freqs), n_bins)` matrix.
+    smoothing = konno_ohmachi.interpolated_smoothing_matrix(
+        n_bins, positions, bandwidth
+    )
 
     return _im_dataset(
         _fas_kernel,
@@ -960,9 +932,7 @@ def fourier_amplitude_spectra(
         kwargs={
             "dt": dt,
             "n_fft": n_fft,
-            "freqs": freqs,
-            "fa_frequencies": fa_frequencies,
-            "bandwidth": bandwidth,
+            "smoothing": smoothing,
         },
     )
 

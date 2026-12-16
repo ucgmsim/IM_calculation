@@ -69,6 +69,47 @@ pub fn matrix_rows(n_bins: usize, bandwidth: f64, start: usize, stop: usize) -> 
     rows
 }
 
+/// Rows of the Konno-Ohmachi smoothing matrix linearly interpolated at
+/// fractional bin `positions`.
+///
+/// Smoothing onto every bin and then linearly interpolating onto a set of
+/// output frequencies are both linear maps, so they compose into one
+/// `(positions.len(), n_bins)` matrix. Row `r` is
+/// `(1 - t) * W[k] + t * W[k + 1]` where `k = floor(positions[r])`,
+/// `t = positions[r] - k` and `W` is the full smoothing matrix. Each row sums
+/// to one.
+///
+/// # Panics
+///
+/// Panics if a position is outside `0..=n_bins - 1`.
+pub fn interpolated_rows(n_bins: usize, bandwidth: f64, positions: ArrayView1<f64>) -> Array2<f64> {
+    let logs = log_bins(n_bins);
+    let mut rows = Array2::<f64>::zeros((positions.len(), n_bins));
+    let mut window = Array1::<f64>::zeros(n_bins);
+
+    for (mut row, &position) in rows.rows_mut().into_iter().zip(&positions) {
+        assert!(
+            position >= 0.0 && position <= (n_bins - 1) as f64,
+            "position {position} is outside 0..={}",
+            n_bins - 1
+        );
+        let lower = position.floor() as usize;
+        let upper_weight = position - lower as f64;
+
+        smoothing_window(lower, logs.view(), bandwidth, row.view_mut());
+        // A position on a bin needs only that bin's row. This also keeps
+        // `lower + 1` in range at the last bin.
+        if upper_weight > 0.0 {
+            smoothing_window(lower + 1, logs.view(), bandwidth, window.view_mut());
+            row.zip_mut_with(&window, |value, &upper| {
+                *value = (1.0 - upper_weight) * *value + upper_weight * upper;
+            });
+        }
+    }
+
+    rows
+}
+
 /// Konno-Ohmachi smoothing without materialising the matrix.
 pub fn smooth(spectra: ArrayView2<f64>, bandwidth: f64) -> Array2<f64> {
     let (n_spectra, n_bins) = spectra.dim();
@@ -200,6 +241,54 @@ mod tests {
         let shipped = matrix_rows(n_bins, BANDWIDTH, 0, n_bins);
         let helper = full_matrix(n_bins, BANDWIDTH).mapv(|value| value as f32);
         assert_eq!(shipped, helper);
+    }
+
+    /// The composed rows must give what smoothing onto every bin and then
+    /// linearly interpolating gives.
+    #[test]
+    fn test_interpolated_rows_match_smooth_then_interpolate() {
+        let n_bins = 129;
+        let matrix = full_matrix(n_bins, BANDWIDTH);
+        let positions = array![0.0, 0.25, 1.0, 17.5, 63.999, 127.75, 128.0];
+        let rows = interpolated_rows(n_bins, BANDWIDTH, positions.view());
+
+        for (row, &position) in rows.rows().into_iter().zip(&positions) {
+            let lower = position.floor() as usize;
+            let upper = (lower + 1).min(n_bins - 1);
+            let t = position - lower as f64;
+            let expected = &matrix.row(lower) * (1.0 - t) + &matrix.row(upper) * t;
+            assert_abs_diff_eq!(row, expected.view(), epsilon = 1e-15);
+            assert_abs_diff_eq!(row.sum(), 1.0, epsilon = 1e-12);
+        }
+    }
+
+    /// A position on a bin is that bin's row exactly, with no rounding from a
+    /// zero-weighted neighbour.
+    #[test]
+    fn test_interpolated_rows_on_a_bin_are_that_row() {
+        let n_bins = 65;
+        let matrix = full_matrix(n_bins, BANDWIDTH);
+        let positions = Array1::from_iter((0..n_bins).map(|bin| bin as f64));
+        let rows = interpolated_rows(n_bins, BANDWIDTH, positions.view());
+        assert_eq!(rows, matrix);
+    }
+
+    #[test]
+    fn test_interpolated_rows_without_positions_are_empty() {
+        let rows = interpolated_rows(65, BANDWIDTH, Array1::zeros(0).view());
+        assert_eq!(rows.dim(), (0, 65));
+    }
+
+    #[test]
+    #[should_panic(expected = "is outside 0..=64")]
+    fn test_interpolated_rows_reject_a_position_past_the_last_bin() {
+        interpolated_rows(65, BANDWIDTH, array![64.5].view());
+    }
+
+    #[test]
+    #[should_panic(expected = "is outside 0..=64")]
+    fn test_interpolated_rows_reject_a_nan_position() {
+        interpolated_rows(65, BANDWIDTH, array![f64::NAN].view());
     }
 
     #[test]

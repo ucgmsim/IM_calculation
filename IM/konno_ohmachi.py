@@ -1,6 +1,7 @@
 """Konno-Ohmachi spectral smoothing."""
 
 import contextlib
+import functools
 import os
 import shutil
 import tempfile
@@ -23,6 +24,9 @@ DEFAULT_MEMORY_BUDGET = 2 * 2**30
 
 KONNO_BLOCK_BYTES = 64 * 2**20
 """Working-set target when building or applying a spilled matrix (bytes)."""
+
+INTERPOLATED_MATRIX_CACHE_SIZE = 8
+"""How many matrices `interpolated_smoothing_matrix` keeps for reuse."""
 
 MEMORY_BUDGET_VARIABLE = "IM_CALCULATION_KO_MEMORY_BUDGET"
 SCRATCH_DIRECTORY_VARIABLE = "IM_CALCULATION_SCRATCH_DIR"
@@ -109,6 +113,81 @@ def smoothing_matrix(
     """
     _check_bandwidth(bandwidth)
     return _core._konno_ohmachi_matrix_rows(n_bins, bandwidth, 0, n_bins)
+
+
+def interpolated_smoothing_matrix(
+    n_bins: int,
+    positions: npt.ArrayLike,
+    bandwidth: float = DEFAULT_BANDWIDTH,
+) -> npt.NDArray[np.float64]:
+    """Build the matrix that smooths a spectrum and interpolates it in one step.
+
+    Smoothing onto every real-FFT bin and then linearly interpolating onto a few
+    output frequencies are both linear, so they compose into a single
+    `(n_positions, n_bins)` matrix. Applying it with `spectra @ matrix.T` costs
+    `n_positions * n_bins` per spectrum where the full matrix costs
+    `n_bins**2`, and gives the same values.
+
+    Parameters
+    ----------
+    n_bins : int
+        Number of real-FFT bins the matrix smooths over.
+    positions : array_like
+        Where to evaluate the smoothed spectrum, in fractional bins: an output
+        frequency `f` sits at `f / bin_spacing`.
+    bandwidth : float, optional
+        Bandwidth of the Konno-Ohmachi window.
+
+    Returns
+    -------
+    ndarray of float64
+        An `(n_positions, n_bins)` row-major matrix whose rows each sum to one.
+        It is cached and shared between callers, so it is read-only.
+
+    Raises
+    ------
+    ValueError
+        If `bandwidth` is not positive and finite, or a position is outside
+        `[0, n_bins - 1]`.
+    """
+    _check_bandwidth(bandwidth)
+    positions = np.ascontiguousarray(positions, dtype=np.float64)
+    if positions.ndim != 1:
+        raise ValueError(f"positions must be one dimensional, got {positions.ndim=}")
+    if not np.all((positions >= 0) & (positions <= n_bins - 1)):
+        raise ValueError(f"positions must lie in [0, {n_bins - 1}]")
+    return _interpolated_rows(n_bins, float(bandwidth), positions.tobytes())
+
+
+@functools.lru_cache(maxsize=INTERPOLATED_MATRIX_CACHE_SIZE)
+def _interpolated_rows(
+    n_bins: int, bandwidth: float, positions: bytes
+) -> npt.NDArray[np.float64]:
+    """Cached builder behind `interpolated_smoothing_matrix`.
+
+    Building the matrix costs far more than applying it, and records that share
+    a padded length, timestep and output frequencies share a matrix.
+
+    Parameters
+    ----------
+    n_bins : int
+        Number of real-FFT bins the matrix smooths over.
+    bandwidth : float
+        Bandwidth of the Konno-Ohmachi window.
+    positions : bytes
+        The float64 positions, as bytes so that they can key the cache.
+
+    Returns
+    -------
+    ndarray of float64
+        The `(n_positions, n_bins)` matrix, read-only because it is shared
+        between callers.
+    """
+    matrix = _core._konno_ohmachi_interpolated_rows(
+        n_bins, bandwidth, np.frombuffer(positions, dtype=np.float64)
+    )
+    matrix.setflags(write=False)
+    return matrix
 
 
 class MatrixStore:
@@ -329,8 +408,10 @@ def _apply(spectra: np.ndarray, matrix: np.ndarray) -> npt.NDArray[np.float64]:
 
 
 def clear_matrix_cache() -> None:
-    """Drop every matrix held by the default store."""
+    """Drop every matrix held by the default store and every cached
+    `interpolated_smoothing_matrix`."""
     MATRICES.clear()
+    _interpolated_rows.cache_clear()
 
 
 def set_scratch_directory(scratch_directory: Path) -> None:
