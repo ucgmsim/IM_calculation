@@ -45,30 +45,6 @@ fn smoothing_window(
     out /= sum;
 }
 
-/// Rows `start..stop` of the Konno-Ohmachi smoothing matrix.
-///
-/// Row `c` is the set of weights that produce output bin `c`, so the result has
-/// shape `(stop - start, n_bins)`, is row-major, and each row sums to one.
-///
-/// # Panics
-///
-/// Panics if `start > stop` or `stop > n_bins`.
-pub fn matrix_rows(n_bins: usize, bandwidth: f64, start: usize, stop: usize) -> Array2<f32> {
-    assert!(start <= stop, "start {start} is past stop {stop}");
-    assert!(stop <= n_bins, "stop {stop} is past n_bins {n_bins}");
-
-    let logs = log_bins(n_bins);
-    let mut rows = Array2::<f32>::zeros((stop - start, n_bins));
-    let mut window = Array1::<f64>::zeros(n_bins);
-
-    for (row, centre) in (start..stop).enumerate() {
-        smoothing_window(centre, logs.view(), bandwidth, window.view_mut());
-        azip!((row_value in rows.row_mut(row), &value in &window) *row_value = value as f32);
-    }
-
-    rows
-}
-
 /// Rows of the Konno-Ohmachi smoothing matrix linearly interpolated at
 /// fractional bin `positions`.
 ///
@@ -108,21 +84,6 @@ pub fn interpolated_rows(n_bins: usize, bandwidth: f64, positions: ArrayView1<f6
     }
 
     rows
-}
-
-/// Konno-Ohmachi smoothing without materialising the matrix.
-pub fn smooth(spectra: ArrayView2<f64>, bandwidth: f64) -> Array2<f64> {
-    let (n_spectra, n_bins) = spectra.dim();
-    let logs = log_bins(n_bins);
-    let mut smoothed = Array2::<f64>::zeros((n_spectra, n_bins));
-    let mut window = Array1::<f64>::zeros(n_bins);
-
-    for centre in 0..n_bins {
-        smoothing_window(centre, logs.view(), bandwidth, window.view_mut());
-        smoothed.column_mut(centre).assign(&spectra.dot(&window));
-    }
-
-    smoothed
 }
 
 #[cfg(test)]
@@ -205,44 +166,6 @@ mod tests {
         }
     }
 
-    /// The matrix-free path must agree with the matrix it replaces.
-    #[test]
-    fn test_matrix_free_matches_matrix() {
-        let n_bins = 129;
-        let spectra = Array2::<f64>::from_shape_fn((3, n_bins), |(row, bin)| {
-            ((row * 7 + bin) as f64).sin().abs() + 0.5
-        });
-
-        let expected = spectra.dot(&full_matrix(n_bins, BANDWIDTH).t());
-        let actual = smooth(spectra.view(), BANDWIDTH);
-
-        assert_abs_diff_eq!(actual, expected, epsilon = 1e-12);
-    }
-
-    /// Row blocks tile the full matrix, which is what lets Python build a matrix
-    /// far larger than memory a block at a time.
-    #[test]
-    fn test_row_blocks_tile_the_matrix() {
-        let n_bins = 65;
-        let whole = matrix_rows(n_bins, BANDWIDTH, 0, n_bins);
-        for split in [0, 1, 17, 64, 65] {
-            let head = matrix_rows(n_bins, BANDWIDTH, 0, split);
-            let tail = matrix_rows(n_bins, BANDWIDTH, split, n_bins);
-            assert_eq!(head.slice(s![.., ..]), whole.slice(s![..split, ..]));
-            assert_eq!(tail.slice(s![.., ..]), whole.slice(s![split.., ..]));
-        }
-    }
-
-    /// The `f64` helper above must agree with the `f32` matrix that ships, or
-    /// the tests built on it would pass while `matrix_rows` drifted.
-    #[test]
-    fn test_full_matrix_helper_matches_matrix_rows() {
-        let n_bins = 65;
-        let shipped = matrix_rows(n_bins, BANDWIDTH, 0, n_bins);
-        let helper = full_matrix(n_bins, BANDWIDTH).mapv(|value| value as f32);
-        assert_eq!(shipped, helper);
-    }
-
     /// The composed rows must give what smoothing onto every bin and then
     /// linearly interpolating gives.
     #[test]
@@ -293,14 +216,11 @@ mod tests {
 
     #[test]
     fn test_degenerate_sizes() {
-        let one = matrix_rows(1, BANDWIDTH, 0, 1);
-        assert_abs_diff_eq!(one[[0, 0]], 1.0, epsilon = 0.0);
+        let one = interpolated_rows(1, BANDWIDTH, array![0.0].view());
+        assert_eq!(one, array![[1.0]]);
 
-        let two = matrix_rows(2, BANDWIDTH, 0, 2);
-        assert_abs_diff_eq!(two[[0, 0]], 1.0, epsilon = 0.0);
-        assert_abs_diff_eq!(two[[0, 1]], 0.0, epsilon = 0.0);
-        assert_abs_diff_eq!(two[[1, 0]], 0.0, epsilon = 0.0);
-        assert_abs_diff_eq!(two[[1, 1]], 1.0, epsilon = 0.0);
+        let two = interpolated_rows(2, BANDWIDTH, array![0.0, 0.5, 1.0].view());
+        assert_eq!(two, array![[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]]);
     }
 
     proptest! {
@@ -314,17 +234,20 @@ mod tests {
             prop_assert!(narrow <= wide + 1e-12, "narrow {narrow} exceeded wide {wide}");
         }
 
-        /// Smoothing a flat spectrum returns it unchanged. This is the
-        /// sharpest statement of the convention: it holds only because the
-        /// contraction runs over the same index the weights are normalised
-        /// over. Contracting over the centre index instead attenuates a flat
-        /// spectrum by up to 25% near the band edges.
+        /// Smoothing a flat spectrum returns it unchanged, wherever it is
+        /// evaluated. This is the sharpest statement of the convention: it
+        /// holds only because the contraction runs over the same index the
+        /// weights are normalised over. Contracting over the centre index
+        /// instead attenuates a flat spectrum by up to 25% near the band
+        /// edges.
         #[test]
-        fn prop_flat_spectrum_is_preserved(n_bins in 8usize..48) {
-            let spectra = Array2::<f64>::ones((1, n_bins));
-            let smoothed = smooth(spectra.view(), BANDWIDTH);
-            for bin in 0..n_bins {
-                prop_assert!((smoothed[[0, bin]] - 1.0).abs() < 1e-12);
+        fn prop_flat_spectrum_is_preserved(n_bins in 8usize..48, fraction in 0.0f64..=1.0) {
+            let positions = Array1::from_iter((0..n_bins).map(|bin| bin as f64))
+                .mapv(|bin| (bin + fraction).min((n_bins - 1) as f64));
+            let rows = interpolated_rows(n_bins, BANDWIDTH, positions.view());
+            let smoothed = rows.dot(&Array1::<f64>::ones(n_bins));
+            for value in smoothed {
+                prop_assert!((value - 1.0).abs() < 1e-12);
             }
         }
     }

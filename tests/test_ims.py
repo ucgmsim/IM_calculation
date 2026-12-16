@@ -1214,18 +1214,19 @@ def test_fas_matches_smoothing_every_bin_then_interpolating(
 
     spectra = np.abs(np.fft.rfft(waveforms, n=n_fft, axis=-1) * dt)
     eas = np.sqrt(0.5 * (spectra[0] ** 2 + spectra[1] ** 2))
-    smoothed = konno_ohmachi.smooth(np.concatenate([spectra, eas[np.newaxis]]))
+    n_bins = len(bin_frequencies)
+    every_bin = konno_ohmachi.interpolated_smoothing_matrix(n_bins, np.arange(n_bins))
+    smoothed = np.concatenate([spectra, eas[np.newaxis]]) @ every_bin.T
     expected = np.apply_along_axis(
         lambda row: np.interp(freqs, bin_frequencies, row), -1, smoothed
     )
 
     fas = ims.fourier_amplitude_spectra(waveforms, dt, freqs)
 
-    # `smooth` holds its matrix as float32, hence the tolerance.
     for index, component in enumerate(["000", "090", "ver", "eas"]):
-        assert fas[component].values == pytest.approx(expected[index], rel=1e-5)
+        assert fas[component].values == pytest.approx(expected[index], rel=1e-12)
     assert fas["geom"].values == pytest.approx(
-        np.sqrt(expected[0] * expected[1]), rel=1e-5
+        np.sqrt(expected[0] * expected[1]), rel=1e-12
     )
 
 
