@@ -189,6 +189,9 @@ def _interpolated_rows(
         weight = upper_weight[rows, np.newaxis]
         np.multiply(windows[index_lower], 1 - weight, out=matrix[rows])
         matrix[rows] += windows[index_upper] * weight
+        # Because matrix is being stored in a functools.lru_cache we need to
+        # ensure it cannot be written into which would corrupt the matrix shared
+        # between several consumers.
         matrix.setflags(write=False)
     return matrix
 
