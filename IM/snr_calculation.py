@@ -135,8 +135,8 @@ def calculate_snr(
     )
 
     # Calculate the SNR. Dataset arithmetic aligns on variable name, so this
-    # produces a 5-variable (000/090/ver/geom/eas) dataset just like fas_signal
-    # and fas_noise. The windows are matched by sqrt(noise_duration / signal_duration)
+    # produces a dataset with the same variables as fas_signal and fas_noise,
+    # of which only 000/090/ver are kept below. The windows are matched by sqrt(noise_duration / signal_duration)
     # as the FAS of stationary noise grows with sqrt(duration).
     with np.errstate(divide="ignore", invalid="ignore"):
         snr = (fas_signal / fas_noise) * np.sqrt(noise_duration / signal_duration)

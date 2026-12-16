@@ -500,6 +500,17 @@ def test_snr_silent_noise_gives_inf_and_nan_without_warnings() -> None:
     assert np.all(np.isnan(result.snr_df["ver"].values))
 
 
+def _benchmarked_components(im: str, components: list[str]) -> list[str]:
+    """Components of an IM the benchmark files hold reference values for.
+
+    The benchmarks predate RotD for FAS and hold NaN there. Those components
+    are covered by test_fas_rotd_matches_rotating_the_waveform instead.
+    """
+    if not im.startswith(ims.IM.FAS.value):
+        return components
+    return [component for component in components if not component.startswith("rotd")]
+
+
 def test_all_ims_benchmark() -> None:
     """Compare benchmark IM calculation against current implementation."""
     # Load the DataFrame
@@ -527,8 +538,9 @@ def test_all_ims_benchmark() -> None:
     # closed-form function of PGV with no independent reference values.
     components = [component for component in result.index if component in data.index]
     for im in result.columns.drop(ims.IM.MMI.value):
-        assert result.loc[components, im].values == pytest.approx(
-            data.loc[components, im].values, abs=5e-4, rel=0.01, nan_ok=True
+        rows = _benchmarked_components(im, components)
+        assert result.loc[rows, im].values == pytest.approx(
+            data.loc[rows, im].values, abs=5e-4, rel=0.01, nan_ok=True
         ), (
             f"Results for {im} do not match!\n{result}"
         )  # 5e-6 implies rounding to five decimal places
@@ -713,8 +725,16 @@ def test_all_ims_benchmark_edge_cases(resource_dir: Path) -> None:
     expected = data.loc[components, result.columns]
 
     # Check for failure
-    if not np.allclose(
-        result.values, expected.values, atol=5e-4, rtol=0.01, equal_nan=True
+    if any(
+        not np.allclose(
+            result.loc[rows, im].to_numpy(),
+            expected.loc[rows, im].to_numpy(),
+            atol=5e-4,
+            rtol=0.01,
+            equal_nan=True,
+        )
+        for im in result.columns
+        for rows in [_benchmarked_components(im, components)]
     ):
         # Define output filename
         diff_filename = f"diff_fail_{resource_dir.stem}.html"
@@ -732,8 +752,9 @@ def test_all_ims_benchmark_edge_cases(resource_dir: Path) -> None:
 
     # Perform standard assertions
     for im in result.columns:
-        assert result[im].values == pytest.approx(
-            expected[im].values, abs=5e-4, rel=0.01, nan_ok=True
+        rows = _benchmarked_components(im, components)
+        assert result.loc[rows, im].values == pytest.approx(
+            expected.loc[rows, im].values, abs=5e-4, rel=0.01, nan_ok=True
         ), f"Results for {im} do not match!\n{result}"
 
 
@@ -916,7 +937,7 @@ def test_nyquist_frequency() -> None:
     np.testing.assert_array_equal(fas.coords["frequency"].values, expected_freqs)
 
     # Verify the shape of the output
-    assert len(fas.data_vars) == 5
+    assert len(fas.data_vars) == len(ims.FAS_COMPONENTS)
     for component in ims.FAS_COMPONENTS:
         assert fas[component].shape == (n_stations, len(expected_freqs)), (
             "Unexpected FAS shape."
@@ -986,7 +1007,7 @@ def test_fourier_amplitude_spectra_shape() -> None:
     freqs = np.array([1.0, 10.0, 20.0], dtype=np.float64)
 
     fas = ims.fourier_amplitude_spectra(waveforms, dt, freqs)
-    assert len(fas.data_vars) == 5  # 5 components: 0, 90, ver, geom, eas
+    assert len(fas.data_vars) == len(ims.FAS_COMPONENTS)
     for component in ims.FAS_COMPONENTS:
         assert fas[component].shape == (n_stations, len(freqs))
 
@@ -1228,6 +1249,183 @@ def test_fas_matches_smoothing_every_bin_then_interpolating(
     assert fas["geom"].values == pytest.approx(
         np.sqrt(expected[0] * expected[1]), rel=1e-12
     )
+
+
+@pytest.fixture
+def polarised_waveforms() -> npt.NDArray[np.float64]:
+    """Two stations of noise whose horizontals differ in strength and are
+    partly correlated, so that the FAS depends on orientation."""
+    rng = np.random.default_rng(1)
+    waveforms = rng.standard_normal((3, 2, 300))
+    waveforms[1] = 0.4 * waveforms[1] + 0.5 * waveforms[0]
+    return waveforms
+
+
+FAS_ROTD_FREQUENCIES = np.array([0.0, 0.7, 3.0, 11.0, 25.0, 50.0])
+
+
+def test_fas_rotd_matches_rotating_the_waveform(
+    polarised_waveforms: npt.NDArray[np.float64],
+) -> None:
+    """The RotD components are taken over spectra rotated in the frequency
+    domain. Rotating the record itself and taking the FAS of the result at
+    every angle must give the same statistics and orientations."""
+    dt = 0.01
+    comp_0, comp_90, comp_ver = polarised_waveforms
+    sweep = []
+    for angle in np.radians(np.arange(180)):
+        rotated = np.stack(
+            [np.cos(angle) * comp_0 + np.sin(angle) * comp_90, comp_90, comp_ver]
+        )
+        fas = ims.fourier_amplitude_spectra(rotated, dt, FAS_ROTD_FREQUENCIES)
+        sweep.append(fas["000"].values)
+    sweep = np.array(sweep)
+
+    fas = ims.fourier_amplitude_spectra(polarised_waveforms, dt, FAS_ROTD_FREQUENCIES)
+
+    assert fas["rotd0"].values == pytest.approx(sweep.min(axis=0), rel=1e-9)
+    assert fas["rotd50"].values == pytest.approx(np.median(sweep, axis=0), rel=1e-9)
+    assert fas["rotd100"].values == pytest.approx(sweep.max(axis=0), rel=1e-9)
+    assert_array_equal(fas["rotd0_orientation"].values, sweep.argmin(axis=0))
+    assert_array_equal(fas["rotd100_orientation"].values, sweep.argmax(axis=0))
+
+
+def test_fas_rotd_brackets_the_components(
+    polarised_waveforms: npt.NDArray[np.float64],
+) -> None:
+    """0 and 90 degrees are two of the angles swept, and RotD50 cannot exceed
+    EAS: the squared smoothed spectra of a perpendicular pair sum to at most
+    twice the squared smoothed EAS."""
+    fas = ims.fourier_amplitude_spectra(polarised_waveforms, 0.01, FAS_ROTD_FREQUENCIES)
+
+    for component in ["000", "090"]:
+        assert np.all(fas["rotd0"] <= fas[component] * (1 + 1e-12))
+        assert np.all(fas[component] <= fas["rotd100"] * (1 + 1e-12))
+    assert np.all(fas["rotd0"] <= fas["rotd50"])
+    assert np.all(fas["rotd50"] <= fas["rotd100"])
+    assert np.all(fas["rotd50"] <= fas["eas"] * (1 + 1e-12))
+    assert np.all(fas["rotd100"] <= np.sqrt(2) * fas["eas"] * (1 + 1e-12))
+    # The fixture is polarised, so the bounds above are not met trivially.
+    assert np.all(
+        fas["rotd100"].sel(frequency=3.0) > 1.05 * fas["rotd0"].sel(frequency=3.0)
+    )
+
+
+@pytest.mark.parametrize("degrees", [17.0, 45.0, 200.0])
+def test_fas_eas_does_not_depend_on_orientation(
+    polarised_waveforms: npt.NDArray[np.float64], degrees: float
+) -> None:
+    """Rotating the horizontal axes is a unitary map of the two spectra, so it
+    preserves the power EAS is built from at every frequency."""
+    comp_0, comp_90, comp_ver = polarised_waveforms
+    angle = np.radians(degrees)
+    turned = np.stack(
+        [
+            np.cos(angle) * comp_0 + np.sin(angle) * comp_90,
+            -np.sin(angle) * comp_0 + np.cos(angle) * comp_90,
+            comp_ver,
+        ]
+    )
+
+    fas = ims.fourier_amplitude_spectra(polarised_waveforms, 0.01, FAS_ROTD_FREQUENCIES)
+    fas_turned = ims.fourier_amplitude_spectra(turned, 0.01, FAS_ROTD_FREQUENCIES)
+
+    assert fas_turned["eas"].values == pytest.approx(fas["eas"].values, rel=1e-12)
+    assert not np.allclose(fas_turned["geom"].values, fas["geom"].values, rtol=1e-3)
+
+
+def test_fas_rotd_orientation_follows_a_rotation_of_the_axes(
+    polarised_waveforms: npt.NDArray[np.float64],
+) -> None:
+    """Turning the axes by a whole number of degrees maps the swept angles
+    onto themselves, so the RotD values stay put and their orientations
+    shift by that many degrees."""
+    comp_0, comp_90, comp_ver = polarised_waveforms
+    angle = np.radians(25)
+    turned = np.stack(
+        [
+            np.cos(angle) * comp_0 + np.sin(angle) * comp_90,
+            -np.sin(angle) * comp_0 + np.cos(angle) * comp_90,
+            comp_ver,
+        ]
+    )
+    freqs = FAS_ROTD_FREQUENCIES[1:]
+
+    fas = ims.fourier_amplitude_spectra(polarised_waveforms, 0.01, freqs)
+    fas_turned = ims.fourier_amplitude_spectra(turned, 0.01, freqs)
+
+    for component in ["rotd0", "rotd50", "rotd100"]:
+        assert fas_turned[component].values == pytest.approx(
+            fas[component].values, rel=1e-9
+        )
+    for component in ["rotd0_orientation", "rotd100_orientation"]:
+        assert_array_equal(
+            fas_turned[component].values, (fas[component].values - 25) % 180
+        )
+
+
+def test_fas_rotd_of_a_linearly_polarised_record() -> None:
+    """A record that moves along one line has no motion across it: RotD100 is
+    the FAS along the line, at the line's angle, and RotD0 vanishes at right
+    angles to it."""
+    rng = np.random.default_rng(2)
+    motion = rng.standard_normal(256)
+    angle = np.radians(30)
+    waveforms = np.stack(
+        [np.cos(angle) * motion, np.sin(angle) * motion, np.zeros_like(motion)]
+    )[:, np.newaxis, :]
+    freqs = np.array([1.0, 5.0, 20.0])
+
+    fas = ims.fourier_amplitude_spectra(waveforms, 0.01, freqs)
+    along = ims.fourier_amplitude_spectra(
+        np.stack([motion, motion, motion])[:, np.newaxis, :], 0.01, freqs
+    )["000"]
+
+    assert fas["rotd100"].values == pytest.approx(along.values, rel=1e-12)
+    assert_array_equal(fas["rotd100_orientation"].values, 30)
+    assert_array_equal(fas["rotd0_orientation"].values, 120)
+    assert np.all(fas["rotd0"].values < 1e-12 * fas["rotd100"].values)
+    assert fas["eas"].values == pytest.approx(along.values / np.sqrt(2), rel=1e-12)
+
+
+def test_fas_rotd_is_nan_for_a_non_finite_record(
+    polarised_waveforms: npt.NDArray[np.float64],
+) -> None:
+    """A NaN sample has no spectrum, so its station has no RotD statistics or
+    orientations, while the other station is unaffected."""
+    broken = polarised_waveforms.copy()
+    broken[0, 0, 10] = np.nan
+
+    fas = ims.fourier_amplitude_spectra(broken, 0.01, FAS_ROTD_FREQUENCIES)
+    intact = ims.fourier_amplitude_spectra(
+        polarised_waveforms, 0.01, FAS_ROTD_FREQUENCIES
+    )
+
+    for component in ims.ROTD_COMPONENTS[4:]:
+        assert np.all(np.isnan(fas[component].isel(station=0).values))
+        assert_array_equal(
+            fas[component].isel(station=1).values,
+            intact[component].isel(station=1).values,
+        )
+
+
+def test_fas_rotd_does_not_depend_on_the_angle_block_size(
+    polarised_waveforms: npt.NDArray[np.float64], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long records are rotated a few angles at a time to bound memory."""
+    whole = ims.fourier_amplitude_spectra(
+        polarised_waveforms, 0.01, FAS_ROTD_FREQUENCIES
+    )
+    # 257 bins of complex128: seven angles to a block, which does not divide 180.
+    monkeypatch.setattr(ims, "ROTD_BLOCK_BYTES", 7 * 257 * 16)
+    blocked = ims.fourier_amplitude_spectra(
+        polarised_waveforms, 0.01, FAS_ROTD_FREQUENCIES
+    )
+
+    for component in ims.FAS_COMPONENTS:
+        assert blocked[component].values == pytest.approx(
+            whole[component].values, rel=1e-12
+        )
 
 
 def test_lazy_matches_eager_fas(sample_waveforms: npt.NDArray[np.float64]) -> None:

@@ -32,7 +32,12 @@ ROTD_COMPONENTS = (
     "rotd100_orientation",
 )
 GEOM_COMPONENTS = ("000", "090", "ver", "geom")
-FAS_COMPONENTS = ("000", "090", "ver", "geom", "eas")
+FAS_COMPONENTS = (*ROTD_COMPONENTS, "eas")
+
+ROTD_ANGLES = np.radians(np.arange(180.0))
+"""Rotation angles RotD is sampled at: 0, 1, ..., 179 degrees."""
+ROTD_BLOCK_BYTES = 64 * 2**20
+"""Working-set target for the rotated spectra of one station (bytes)."""
 
 DAMPING = 0.05
 G = 981
@@ -815,6 +820,62 @@ def pseudo_spectral_acceleration(
     )
 
 
+def _fas_rotd(
+    spectrum_0: npt.NDArray[np.complex128],
+    spectrum_90: npt.NDArray[np.complex128],
+    smoothing: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    """RotD statistics of the smoothed FAS of one station.
+
+    The horizontal pair rotated to an angle has the spectrum
+    `cos(angle) * spectrum_0 + sin(angle) * spectrum_90`, so the record is
+    transformed once and rotated in the frequency domain. Each rotated
+    amplitude spectrum is smoothed like the `000` and `090` components, then
+    the statistics are taken over the angles at every output frequency.
+
+    Parameters
+    ----------
+    spectrum_0 : ndarray of complex
+        Fourier spectrum of the 0° component, shape `(n_bins,)`.
+    spectrum_90 : ndarray of complex
+        Fourier spectrum of the 90° component, shape `(n_bins,)`.
+    smoothing : ndarray of float
+        The `(n_freqs, n_bins)` smoothing and interpolation matrix.
+
+    Returns
+    -------
+    ndarray of float
+        An `(n_freqs, 5)` array: RotD0, RotD50 and RotD100, then the angles
+        (degrees) at which RotD0 and RotD100 occur. A tie takes the lowest
+        angle. A frequency whose spectrum is not finite is NaN throughout.
+    """
+    n_freqs, n_bins = smoothing.shape
+    rotated = np.empty((len(ROTD_ANGLES), n_freqs), dtype=np.float64)
+    block = max(1, ROTD_BLOCK_BYTES // (n_bins * np.complex128().itemsize))
+    for start in range(0, len(ROTD_ANGLES), block):
+        angles = ROTD_ANGLES[start : start + block, np.newaxis]
+        amplitudes = np.abs(np.cos(angles) * spectrum_0 + np.sin(angles) * spectrum_90)
+        rotated[start : start + block] = amplitudes @ smoothing.T
+
+    lowest = rotated.argmin(axis=0)
+    highest = rotated.argmax(axis=0)
+    stats = np.stack(
+        [
+            rotated.min(axis=0),
+            # An even number of angles, so this is the mean of the central pair.
+            np.median(rotated, axis=0),
+            rotated.max(axis=0),
+            lowest.astype(np.float64),
+            highest.astype(np.float64),
+        ],
+        axis=-1,
+    )
+    # argmin and argmax point at a NaN where there is one, but there is no
+    # orientation to report there.
+    stats[np.isnan(rotated).any(axis=0)] = np.nan
+    return stats
+
+
 def _fas_kernel(
     block: np.ndarray,
     *,
@@ -840,16 +901,17 @@ def _fas_kernel(
     Returns
     -------
     ndarray
-        A `(*lead, n_freqs, len(FAS_COMPONENTS))` array of Fourier
-        amplitudes, the last component being EAS.
+        A `(*lead, n_freqs, len(FAS_COMPONENTS))` array: Fourier amplitudes
+        and RotD orientations laid out as `ROTD_COMPONENTS`, then EAS.
     """
     components, lead = _components(block)
     n_components, rows, _ = components.shape
     n_freqs, n_fa = smoothing.shape
 
-    spectra = np.empty((n_components, rows, n_fa), dtype=np.float64)
+    fourier = np.empty((n_components, rows, n_fa), dtype=np.complex128)
     for index in range(n_components):
-        spectra[index] = np.abs(np.fft.rfft(components[index], n=n_fft, axis=-1) * dt)
+        fourier[index] = np.fft.rfft(components[index], n=n_fft, axis=-1) * dt
+    spectra = np.abs(fourier)
 
     # EAS is computed from the *unsmoothed* spectrum to avoid distortion of
     # inter-frequency correlations, then smoothed alongside 000/090/ver.
@@ -862,7 +924,13 @@ def _fas_kernel(
     smoothed = spectra_and_eas @ smoothing.T
 
     geom = np.sqrt(smoothed[Component.COMP_0] * smoothed[Component.COMP_90])
-    out = np.stack([smoothed[0], smoothed[1], smoothed[2], geom, smoothed[3]], axis=-1)
+    rotd = np.empty((rows, n_freqs, 5), dtype=np.float64)
+    for row in range(rows):
+        rotd[row] = _fas_rotd(
+            fourier[Component.COMP_0, row], fourier[Component.COMP_90, row], smoothing
+        )
+    peaks = np.stack([smoothed[0], smoothed[1], smoothed[2], geom], axis=-1)
+    out = np.concatenate([peaks, rotd, smoothed[3][..., np.newaxis]], axis=-1)
     return out.reshape(lead + (n_freqs, len(FAS_COMPONENTS)))
 
 
@@ -890,8 +958,17 @@ def fourier_amplitude_spectra(
     Returns
     -------
     xr.Dataset
-        One data variable per component, each with a `frequency` dimension,
-        containing FAS values for ['000', '090', 'ver', 'geom', 'eas'].
+        One data variable per component in `FAS_COMPONENTS`, each with a
+        `frequency` dimension: FAS values for `['000', '090', 'ver', 'geom',
+        'rotd0', 'rotd50', 'rotd100']`, then `rotd0_orientation` and
+        `rotd100_orientation` holding the angle (degrees) at which RotD0 and
+        RotD100 occur, then `eas`.
+
+    Notes
+    -----
+    The RotD components are taken over the smoothed amplitude spectra of the
+    horizontal pair rotated through 0, 1, ..., 179 degrees. EAS does not depend
+    on the orientation of the horizontal axes, and RotD50 is at most EAS.
 
     Raises
     ------
