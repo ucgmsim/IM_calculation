@@ -1,6 +1,7 @@
 """Intensity Measure Implementations."""
 
 import functools
+import threading
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum, StrEnum
@@ -38,6 +39,13 @@ ROTD_ANGLES = np.radians(np.arange(180.0))
 """Rotation angles RotD is sampled at: 0, 1, ..., 179 degrees."""
 ROTD_BLOCK_BYTES = 64 * 2**20
 """Working-set target for the rotated spectra of one station (bytes)."""
+_BLAS_CALLERS = threading.BoundedSemaphore(64)
+"""Held while a kernel calls BLAS, to bound how many threads do so at once.
+
+numpy's bundled OpenBLAS has 128 buffer slots, and corrupts memory if it runs
+out. Its own threads, up to 64, each keep one, which leaves 64 for the threads
+calling it.
+"""
 
 DAMPING = 0.05
 G = 981
@@ -820,6 +828,30 @@ def pseudo_spectral_acceleration(
     )
 
 
+def _smooth_spectra(
+    spectra: npt.NDArray[np.float64], smoothing: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Smooth amplitude spectra onto the output frequencies.
+
+    Any number of threads may call this at once: those beyond what OpenBLAS can
+    serve wait their turn.
+
+    Parameters
+    ----------
+    spectra : ndarray of float
+        Amplitude spectra of shape `(..., n_bins)`.
+    smoothing : ndarray of float
+        The `(n_freqs, n_bins)` smoothing and interpolation matrix.
+
+    Returns
+    -------
+    ndarray of float
+        The smoothed spectra, of shape `(..., n_freqs)`.
+    """
+    with _BLAS_CALLERS:
+        return spectra @ smoothing.T
+
+
 def _fas_rotd(
     spectrum_0: npt.NDArray[np.complex128],
     spectrum_90: npt.NDArray[np.complex128],
@@ -855,7 +887,7 @@ def _fas_rotd(
     for start in range(0, len(ROTD_ANGLES), block):
         angles = ROTD_ANGLES[start : start + block, np.newaxis]
         amplitudes = np.abs(np.cos(angles) * spectrum_0 + np.sin(angles) * spectrum_90)
-        rotated[start : start + block] = amplitudes @ smoothing.T
+        rotated[start : start + block] = _smooth_spectra(amplitudes, smoothing)
 
     lowest = rotated.argmin(axis=0)
     highest = rotated.argmax(axis=0)
@@ -931,7 +963,7 @@ def _fas_kernel(
     )
     spectra_and_eas = np.concatenate([spectra, eas_unsmoothed[np.newaxis]], axis=0)
 
-    smoothed = spectra_and_eas @ smoothing.T
+    smoothed = _smooth_spectra(spectra_and_eas, smoothing)
 
     geom = np.sqrt(smoothed[Component.COMP_0] * smoothed[Component.COMP_90])
     peaks = np.stack([smoothed[0], smoothed[1], smoothed[2], geom], axis=-1)

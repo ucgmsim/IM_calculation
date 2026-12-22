@@ -2,8 +2,11 @@
 
 import functools
 import re
+import threading
+import time
 import warnings
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import dask.array as da
@@ -1714,3 +1717,57 @@ def test_calculate_ims_mmi_matches_pgv_conversion() -> None:
     expected = ims.worden_mmi(xr.DataArray(result.loc[rows, "PGV"].to_numpy()))
     assert_array_equal(result.loc[rows, "MMI"].to_numpy(), expected.values)
     assert result.loc[result.index.difference(rows), "MMI"].isna().all()
+
+
+def test_fas_kernel_bounds_concurrent_blas_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """More threads than OpenBLAS can serve share it without changing the FAS."""
+    callers, workers = 2, 8
+    monkeypatch.setattr(ims, "_BLAS_CALLERS", threading.BoundedSemaphore(callers))
+    lock = threading.Lock()
+    running = peak = 0
+
+    class SlowTranspose:
+        """Right operand of `spectra @ smoothing.T` that counts its callers."""
+
+        __array_ufunc__ = None
+
+        def __init__(self, matrix: np.ndarray) -> None:
+            self.matrix = matrix
+
+        def __rmatmul__(self, spectra: np.ndarray) -> np.ndarray:
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.02)
+            with lock:
+                running -= 1
+            return spectra @ self.matrix.T
+
+    class Smoothing:
+        def __init__(self, matrix: np.ndarray) -> None:
+            self.shape = matrix.shape
+            self.T = SlowTranspose(matrix)
+
+    n_fft = 64
+    matrix = konno_ohmachi.interpolated_smoothing_matrix(
+        n_fft // 2 + 1, np.linspace(1, n_fft // 2, 5)
+    )
+    block = np.random.default_rng(0).standard_normal((1, 3, 50))
+    kernel = functools.partial(ims._fas_kernel, block, dt=0.01, n_fft=n_fft)
+    with ThreadPoolExecutor(workers) as executor:
+        futures = [
+            executor.submit(
+                kernel,
+                smoothing=Smoothing(matrix),  # ty: ignore[invalid-argument-type]
+            )
+            for _ in range(workers)
+        ]
+        results = [future.result() for future in futures]
+
+    assert peak == callers
+    expected = kernel(smoothing=matrix)
+    for result in results:
+        assert_array_equal(result, expected)
