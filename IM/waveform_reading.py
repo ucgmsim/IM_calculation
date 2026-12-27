@@ -90,10 +90,9 @@ def read_ascii(
         np.stack((comp_000, comp_090, comp_ver), axis=1)
     )
     # Extract the sampling interval (dt) from the 000 component file
-    delta = pd.read_csv(file_000, sep=r"\s+", header=None, nrows=2, skiprows=1).iloc[
-        0, 1
-    ]
-    assert isinstance(delta, float)
+    delta = float(
+        pd.read_csv(file_000, sep=r"\s+", header=None, nrows=2, skiprows=1).iloc[0, 1]
+    )
 
     if np.any(np.isnan(waveform_data)):
         raise ValueError("Components contain NaN values.")
