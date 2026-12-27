@@ -91,3 +91,21 @@ def test_read_ascii_unequal_component_lengths_raises(tmp_path: Path):
     ]
     with pytest.raises(ValueError, match="NaN"):
         waveform_reading.read_ascii(*write_components(tmp_path, components))
+
+
+def test_read_ascii_integer_dt(tmp_path: Path):
+    # dt and samples written as integers make pandas infer an int64 column.
+    body = "STAT 000\n13 1 0 0 0 0 0 0\n0 1 2 3 4 5\n6 7 8 9 10 11\n12\n"
+    files = []
+    for name in ("000", "090", "ver"):
+        path = tmp_path / f"wave.{name}"
+        path.write_text(body)
+        files.append(path)
+
+    dt, waveform = waveform_reading.read_ascii(*files)
+
+    assert dt == 1.0
+    assert isinstance(dt, float)
+    assert waveform.shape == (1, 13, 3)
+    assert waveform.dtype == np.float64
+    np.testing.assert_array_equal(waveform[0, :, 0], np.arange(13, dtype=float))
